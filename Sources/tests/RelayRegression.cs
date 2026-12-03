@@ -45,6 +45,8 @@ internal static class RelayRegression {
             using(var allowed=Connect(port,ip)){
                 var get=upstream.AcceptTcpClientAsync();if(!get.Wait(3000))throw new Exception("Verified relay did not connect.");
                 using(var peer=get.Result){peer.ReceiveTimeout=3000;Header(peer.GetStream());
+                    // A valid DNS retry and upstream dial can exceed the former five-second guard timeout.
+                    System.Threading.Thread.Sleep(5400);
                     var ok=Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\n\r\n");peer.GetStream().Write(ok,0,ok.Length);Header(allowed.GetStream());
                     guard.SetForwardUntil(DateTime.MinValue);Closed(allowed);
                 }

@@ -14,6 +14,7 @@ namespace AdvancedAINetwork.Gateway {
     public sealed class GatewayProxy : IDisposable {
         readonly GatewayTransport transport;
         readonly GatewayDns dns;
+        readonly CancellationTokenSource stopping = new CancellationTokenSource();
         readonly int frontPort;
         readonly ConnectionTimingLog timing;
         readonly TcpListener listener;
@@ -26,7 +27,7 @@ namespace AdvancedAINetwork.Gateway {
         public GatewayProxy(GatewayTransport transport, int port, int frontPort) : this(transport,port,frontPort,null) {}
         internal GatewayProxy(GatewayTransport transport, int port, int frontPort, ConnectionTimingLog timing) {
             this.timing = timing;
-            this.transport = transport; this.frontPort = frontPort; dns = new GatewayDns(transport);
+            this.transport = transport; this.frontPort = frontPort; dns = new GatewayDns(transport, null, stopping.Token);
             listener = new TcpListener(IPAddress.Loopback, port);
             listener.Server.ExclusiveAddressUse = true; listener.Start(128);
             Task.Run((Action)Accept);
@@ -113,6 +114,7 @@ namespace AdvancedAINetwork.Gateway {
             }
             GatewayTransport.RoutedTcp routed = null; TcpClient output = null; bool acknowledged = false;
             try {
+                if (port == 53) throw new IOException("Plaintext DNS is disabled on the dedicated proxy.");
                 if(trace!=null)trace.Mark("destination",new {api=string.Equals(host,AiCompatibility.S_0e4a7f621b2756,StringComparison.OrdinalIgnoreCase),port});
                 if (ManagedRules.IsDownload(host)) {
                     // Port 17891 is the Clash-facing entry. A download arriving there
@@ -122,15 +124,17 @@ namespace AdvancedAINetwork.Gateway {
                 } else if (IPAddress.TryParse(host, out numeric) && Synthetic(numeric)) {
                     if(trace!=null)trace.Phase("guard_mapping");
                     if (port != 80 && port != 443) throw new IOException("Unsupported synthetic-domain port.");
-                    output = new TcpClient(); output.ReceiveTimeout = output.SendTimeout = 5000;
+                    output = new TcpClient(); output.SendTimeout = 5000;
                     await output.ConnectAsync(IPAddress.Parse("127.0.0.2"), 17892).ConfigureAwait(false);
                     Stream mapped = output.GetStream(); Write(mapped, "CONNECT " + host + ":" + port + " HTTP/1.1\r\nHost: " + host + "\r\n\r\n");
-                    if (!Header(mapped, mapped.ReadByte()).StartsWith("HTTP/1.1 200 ", StringComparison.Ordinal)) throw new IOException("Domain guard rejected the mapping.");
+                    if (!ProxyHandshake.ReadResponse(mapped, ProxyHandshake.MappingTimeoutMs, 32768).StartsWith("HTTP/1.1 200 ", StringComparison.Ordinal)) throw new IOException("Domain guard rejected the mapping.");
                 } else {
                     if(trace!=null)trace.Phase("resolve");
-                    var address=dns.Resolve(host);
-                    if(trace!=null)trace.Phase("upstream_connect");
-                    routed=transport.OpenTcp(address,port);output=routed.Client;
+                    using (var selected = transport.RetainActiveRoute()) {
+                        var address = dns.ResolveOn(host,selected,false);
+                        if(trace!=null)trace.Phase("upstream_connect");
+                        routed=transport.OpenActiveTcp(address,port,selected);output=routed.Client;
+                    }
                 }
                 if(trace!=null)trace.Phase("proxy_reply");
                 lock (sync) { if (stopped) throw new IOException("Proxy stopped."); clients.Add(output); }
@@ -195,18 +199,22 @@ namespace AdvancedAINetwork.Gateway {
                         using (var bytes = new MemoryStream(b, 4, b.Length - 4)) {
                             string name = SocksHost(bytes, b[3]); byte[] p = Read(bytes, 2); int port = p[0] * 256 + p[1];
                             // The configured Clash front is HTTP/mixed. Decline download QUIC so the client can retry over HTTPS.
-                            if(ManagedRules.IsDownload(name))continue;
-                            IPAddress address = dns.Resolve(name);
-                            if(Synthetic(address))continue;
-                            string key = address + ":" + port; GatewayTransport.RoutedUdp route;
-                            if (!routes.TryGetValue(key, out route)) {
-                                if (routes.Count >= 64) continue;
-                                route = transport.OpenUdp(address, port); routes.Add(key, route);
-                                if (client == null) client = received.RemoteEndPoint;
-                                replies.Add(UdpReplies(route, relay, client, address, port));
+                            if(port==53 || ManagedRules.IsDownload(name))continue;
+                            GatewayTransport.RoutedUdp route;
+                            using (var selected = transport.RetainActiveRoute()) {
+                                IPAddress address = dns.ResolveOn(name,selected,false);
+                                if(Synthetic(address))continue;
+                                string key = address + ":" + port;
+                                if (!routes.TryGetValue(key, out route)) {
+                                    if (routes.Count >= 64) continue;
+                                    route = transport.OpenUdp(address, port, selected, false); routes.Add(key, route);
+                                    if (client == null) client = received.RemoteEndPoint;
+                                    replies.Add(UdpReplies(route, relay, client, address, port));
+                                }
                             }
                             byte[] payload = Read(bytes, (int)(bytes.Length - bytes.Position));
-                            await route.Client.SendAsync(payload, payload.Length).ConfigureAwait(false); Interlocked.Add(ref uploaded, payload.Length);
+                            await route.Client.SendAsync(payload, payload.Length).ConfigureAwait(false);
+                            Interlocked.Add(ref uploaded, payload.Length);
                         }
                     }
                 } catch (Exception error) { failure = error; }
@@ -225,9 +233,20 @@ namespace AdvancedAINetwork.Gateway {
                     byte[] b = new byte[payload.Length + 10]; b[3] = 1; Array.Copy(address.GetAddressBytes(), 0, b, 4, 4); b[8] = (byte)(port >> 8); b[9] = (byte)port; Array.Copy(payload, 0, b, 10, payload.Length);
                     await relay.SendAsync(b, b.Length, client).ConfigureAwait(false); Interlocked.Add(ref downloaded, payload.Length);
                 }
-            } catch (ObjectDisposedException) { } catch (SocketException) { }
+            } catch (ObjectDisposedException) { } catch (SocketException) { } catch (OperationCanceledException) { }
         }
         public object Status() { lock (sync) return new { connections = Interlocked.Read(ref connections), active_sockets = clients.Count, upload = Interlocked.Read(ref uploaded), download = Interlocked.Read(ref downloaded), errors = Interlocked.Read(ref errors), last_error = LastError }; }
-        public void Dispose() { TcpClient[] copy; lock (sync) { stopped = true; copy = clients.ToArray(); } listener.Stop(); foreach (var client in copy) client.Close(); }
+        public void Dispose() {
+            TcpClient[] copy;
+            lock (sync) {
+                if (stopped) return;
+                stopped = true;
+                copy = clients.ToArray();
+            }
+            stopping.Cancel();
+            listener.Stop();
+            foreach (var client in copy) client.Close();
+            stopping.Dispose();
+        }
     }
 }

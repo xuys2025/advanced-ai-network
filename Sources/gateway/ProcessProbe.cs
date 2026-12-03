@@ -18,6 +18,14 @@ public static class ProcessProbe {
     static string executable { get { return System.Reflection.Assembly.GetExecutingAssembly().Location; } }
     static void Save(string path, object value) { File.WriteAllText(path, Json.Serialize(value), new UTF8Encoding(false)); }
     static void Require(bool good, string message) { if (!good) throw new IOException(message); }
+    // Only the PID/flow classification is under test for these short-lived sockets.
+    // Use a nameless discard datagram, including for the intentionally unselected child.
+    static void SendFlowMarker() {
+        using (var udp = new UdpClient(AddressFamily.InterNetwork)) {
+            byte[] marker = { 1 };
+            udp.Send(marker, marker.Length, new IPEndPoint(IPAddress.Parse("192.0.2.1"), 9));
+        }
+    }
     static int Child(string[] args) {
         string root = args[1], role = args[2];
         var report = new Dictionary<string, object> { {"success",false}, {"pid",Process.GetCurrentProcess().Id}, {"role",role} };
@@ -31,14 +39,15 @@ public static class ProcessProbe {
                         var connect = tcp.ConnectAsync(IPAddress.Parse("1.1.1.1"),443); Require(connect.Wait(5000),"Selected TCP connection timed out."); connect.GetAwaiter().GetResult();
                         report["direct_https_" + round] = LinkProbe.HttpsTrace(tcp);
                     }
-                    using (var udp = new UdpClient(AddressFamily.InterNetwork)) LinkProbe.Dns(udp);
-                    report["udp_dns_" + round] = true;
+                    SendFlowMarker();
+                    ProxyProbe.PlainDnsBlocked(int.Parse(args[4]));
+                    report["plain_dns_blocked_" + round] = true;
                 }
                 report["system_proxy_https_" + round] = TransportProbe.Clash(int.Parse(args[3]));
             }
             // Both roles send from sockets that close immediately. Their rows
             // can vanish before packet capture; FLOW ownership must survive.
-            for(int n=0;n<20;n++)using(var burst=new UdpClient(AddressFamily.InterNetwork)){byte[] query=GatewayDns.Query("example.com");burst.Send(query,query.Length,new IPEndPoint(IPAddress.Parse("1.1.1.1"),53));}
+            for(int n=0;n<20;n++)SendFlowMarker();
             Thread.Sleep(600);report["short_lived_udp_sockets"]=20;
             report["success"] = true;
         } catch (Exception error) { report["error"] = error.GetBaseException().ToString(); }
@@ -70,7 +79,7 @@ public static class ProcessProbe {
             firewall = Activator.CreateInstance(Type.GetTypeFromProgID("HNetCfg.FwPolicy2"));
             dynamic rule = Activator.CreateInstance(Type.GetTypeFromProgID("HNetCfg.FWRule"));
             rule.Name = ruleName; rule.ApplicationName = executable; rule.Grouping = "AdvancedAINetwork-LanProbe"; rule.Protocol = 6; rule.LocalPorts = "34010"; rule.LocalAddresses = "172.31.254.1"; rule.Interfaces = new object[]{"AdvancedAINetwork-TUN"}; rule.Direction = 1; rule.Action = 1; rule.Profiles = 7; rule.Enabled = true; firewall.Rules.Add(rule); Marshal.ReleaseComObject(rule);
-            var info = new ProcessStartInfo(executable,"child \"" + root + "\" selected " + args[3]) { UseShellExecute = false, CreateNoWindow = true };
+            var info = new ProcessStartInfo(executable,"child \"" + root + "\" selected " + args[3] + " " + proxy.Port) { UseShellExecute = false, CreateNoWindow = true };
             selected = Process.Start(info); info.Arguments = "child \"" + root + "\" control " + args[3]; control = Process.Start(info);
             uint selectedPid = (uint)selected.Id;
             selector = pid => pid == selectedPid ? 1 : 0;

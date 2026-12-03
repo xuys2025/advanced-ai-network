@@ -59,16 +59,10 @@ public static class LinkProbe {
             return result;
         }
     }
-    public static void Dns(UdpClient client) {
-        byte[] query = { 0x41,0x92,1,0,0,1,0,0,0,0,0,0,7,101,120,97,109,112,108,101,3,99,111,109,0,0,1,0,1 };
-        client.Client.ReceiveTimeout = 4000;
-        client.Connect(IPAddress.Parse("1.1.1.1"), 53);
-        client.Send(query, query.Length);
-        IPEndPoint peer = null;
-        byte[] reply = client.Receive(ref peer);
-        if (reply.Length < 12 || reply[0] != query[0] || reply[1] != query[1] ||
-            (reply[2] & 128) == 0 || (reply[3] & 15) != 0 || (reply[6] == 0 && reply[7] == 0))
-            throw new IOException("UDP DNS probe did not return a matching answer.");
+    internal static void Dns(TcpClient socket) {
+        byte[] query = GatewayDns.Query("example.com");
+        int ttl, maxAge, age;
+        GatewayDns.Parse(query, DohClient.Exchange(socket, query, out maxAge, out age), out ttl);
     }
     public static int Main(string[] args) {
         if (args.Length != 5) { Console.Error.WriteLine("Usage: LinkProbe <adapter-guid> <local-ip> <gateway-ip> <clash-port> <report>"); return 2; }
@@ -80,14 +74,15 @@ public static class LinkProbe {
         try {
             var local = IPAddress.Parse(args[1]);
             using (var tcp = new TcpClient(new IPEndPoint(local, 0)))
-            using (var udp = new UdpClient(new IPEndPoint(local, 0))) {
+            using (var dns = new TcpClient(new IPEndPoint(local, 0))) {
                 int tcpPort = ((IPEndPoint)tcp.Client.LocalEndPoint).Port;
-                int udpPort = ((IPEndPoint)udp.Client.LocalEndPoint).Port;
+                int dnsPort = ((IPEndPoint)dns.Client.LocalEndPoint).Port;
+                int dnsSyn = 0;
                 link = new GatewayLink(args[0], args[1], args[2]);
                 report["gateway_mac"] = link.GatewayMac;
                 string filter = "outbound and not loopback and not impostor and ip and ip.SrcAddr == " + local +
-                    " and ip.DstAddr == 1.1.1.1 and ((tcp and tcp.SrcPort == " + tcpPort +
-                    " and tcp.DstPort == 443) or (udp and udp.SrcPort == " + udpPort + " and udp.DstPort == 53))";
+                    " and ip.DstAddr == 1.1.1.1 and tcp and tcp.DstPort == 443 and (tcp.SrcPort == " + tcpPort +
+                    " or tcp.SrcPort == " + dnsPort + ")";
                 // NO_INSTALL: reuse the already installed signed WinDivert driver.
                 handle = Divert.WinDivertOpen(filter, 0, 321, 16);
                 if (handle == new IntPtr(-1)) throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot open the scoped probe filter.");
@@ -95,13 +90,21 @@ public static class LinkProbe {
                 worker = Task.Factory.StartNew(() => {
                     var data = new byte[65535]; var metadata = new byte[80]; uint length;
                     while (Divert.WinDivertRecv(capture, data, (uint)data.Length, out length, metadata)) {
-                        try { link.Send(data, (int)length, metadata); Interlocked.Increment(ref packets); }
+                        try {
+                            link.Send(data, (int)length, metadata);
+                            int h = (data[0] & 15) * 4;
+                            if (h >= 20 && h+14 <= length && data[h]*256+data[h+1] == dnsPort && (data[h+13]&2) != 0)
+                                Interlocked.Exchange(ref dnsSyn,1);
+                            Interlocked.Increment(ref packets);
+                        }
                         catch (Exception error) { forwardingError = error.Message; }
                     }
                 }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
                 Wait(tcp.ConnectAsync(IPAddress.Parse("1.1.1.1"), 443), 5000, "Gateway TCP connect");
                 report["gateway_https"] = HttpsTrace(tcp);
-                Dns(udp); report["gateway_udp_dns"] = true;
+                Wait(dns.ConnectAsync(DohClient.Address,443),5000,"DoH connect");
+                if (!SpinWait.SpinUntil(() => Volatile.Read(ref dnsSyn) != 0,100)) throw new IOException("Unverified DoH route.");
+                Dns(dns); report["gateway_doh"] = true;
                 // While capture is active, a separate socket must still use Clash.
                 using (var control = new TcpClient()) {
                     Wait(control.ConnectAsync(IPAddress.Loopback, int.Parse(args[3])), 3000, "Clash control connect");

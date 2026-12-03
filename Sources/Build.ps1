@@ -47,6 +47,7 @@ $gateway=@(Get-ChildItem (Join-Path $PSScriptRoot 'gateway') -Filter *.cs|Select
 $gateway+=@(Get-ChildItem (Join-Path $PSScriptRoot 'native') -Filter *.cs|Select-Object -ExpandProperty FullName)
 $guardProof=Join-Path $PSScriptRoot 'guard\GuardHeartbeat.cs'
 $gateway+= $guardProof
+$gateway+= Join-Path $PSScriptRoot 'guard\ProxyHandshake.cs'
 $gateway+= $compatibility
 foreach($main in @('GatewayService','IdentityProbe','SetupInspect','DnsTests','GatewayValidationTests','IdentityPathTests','ProtectionAudit','RouteProbe','ManagedRulesTests','GuardPolicyTool')){
     & $csc /nologo /utf8output /optimize+ /debug- /platform:x64 /target:exe @refs ('/main:'+$main) ('/out:'+(Join-Path $out ($main+'.exe'))) @gateway

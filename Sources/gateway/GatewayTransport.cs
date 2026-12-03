@@ -58,6 +58,17 @@ namespace AdvancedAINetwork.Gateway {
 
         public sealed class Route : IDisposable {
             internal readonly GatewayTransport Owner; internal readonly IExitLink Link;
+            DnsCache dns;
+            long dnsGeneration;
+            internal DnsCache DnsFor(long generation) {
+                lock (sync) {
+                    if (dns == null || dnsGeneration != generation) {
+                        dns = new DnsCache();
+                        dnsGeneration = generation;
+                    }
+                    return dns;
+                }
+            }
             readonly string key;
             readonly object sync=new object();int refs=1;
             internal Route(GatewayTransport owner,IExitLink link,string key){Owner=owner;Link=link;this.key=key;}
@@ -97,40 +108,77 @@ namespace AdvancedAINetwork.Gateway {
             return protocol + "/" + port + "/" + remote + "/" + remotePort;
         }
         static int Port(byte[] packet, int offset) { return packet[offset] * 256 + packet[offset + 1]; }
-        static void ValidateTarget(IPAddress target, int port) {
+        internal static bool BlockRulePacket(byte[] packet, int length) {
+            if (length < 20) return true;
+            if (packet[9] != 6 && packet[9] != 17) return false;
+            int header = (packet[0] & 15) * 4;
+            return header < 20 || header + 4 > length || (Port(packet, 6) & 0x3fff) != 0 ||
+                Port(packet, header + 2) == 53;
+        }
+        internal static void ValidateTarget(IPAddress target, int port) {
+            if (port == 53) throw new IOException("Plaintext DNS is disabled on the dedicated exit.");
             if (target.AddressFamily != AddressFamily.InterNetwork || port < 1 || port > 65535)
                 throw new IOException("Only an IPv4 unicast destination and a valid port are supported.");
             byte[] bytes = target.GetAddressBytes();
             if (bytes[0] == 0 || bytes[0] == 127 || bytes[0] >= 224 || bytes[0] == 169 && bytes[1] == 254)
                 throw new IOException("The gateway transport does not forward local IPC, multicast, or broadcast.");
         }
-        Lease Register(int protocol, int port, IPAddress target, int remotePort, Action close, Route route) {
+        Lease Register(int protocol, int port, IPAddress target, int remotePort, Action close, Route route, bool probe) {
             if (!Ready) throw new IOException("The gateway transport is unavailable.");
-            bool probe=route!=null;
-            lock(routeSync){route=route??activeRoute;if(route.Owner!=this)throw new IOException("Invalid gateway route.");route.Retain();}
+            lock(routeSync){
+                route=route??activeRoute;
+                if(route.Owner!=this || (!probe && route!=activeRoute))throw new IOException("Gateway route changed.");
+                route.Retain();
+            }
             var lease = new Lease(this, Key(protocol, port, target, remotePort), close, route, probe);
             if(!owned.TryAdd(lease.Key,lease)){lease.ReleaseRoute();throw new IOException("Gateway socket tuple is still reserved.");}
             if (!Ready) { lease.Close(); throw new IOException("The gateway transport stopped during socket registration."); }
             return lease;
         }
         public RoutedTcp OpenTcp(IPAddress target, int port, Route route = null) {
+            return OpenTcp(target, port, route, route != null, false);
+        }
+        internal RoutedTcp OpenActiveTcp(IPAddress target, int port, Route route) {
+            return OpenTcp(target, port, route, false, false);
+        }
+        internal RoutedTcp OpenResolver(Route route, bool probe) {
+            return OpenTcp(DohClient.Address, 443, route, probe, true);
+        }
+        internal long RequireDnsRoute(Route route, bool probe) {
+            lock (routeSync) {
+                var tail = route.Link as TailscaleLink;
+                if (!Ready || route.Owner != this || (!probe && (route != activeRoute || (tail != null && !tail.Verified))))
+                    throw new IOException("Dedicated DNS route is unavailable.");
+                return tail == null ? 0 : tail.Generation;
+            }
+        }
+        RoutedTcp OpenTcp(IPAddress target, int port, Route route, bool probe, bool verifySyn) {
             ValidateTarget(target, port);
             var client = new TcpClient(AddressFamily.InterNetwork);
             Lease lease = null;
             try {
                 client.ExclusiveAddressUse = true;
                 client.NoDelay = true;
+                // Discard queued DNS bytes if the route is revoked mid-query. A
+                // graceful close could otherwise keep retransmitting after capture stops.
+                if (verifySyn) client.LingerState = new LingerOption(true, 0);
                 client.Client.DontFragment = true;
                 client.Client.Bind(new IPEndPoint(local, 0));
-                lease = Register(6, ((IPEndPoint)client.Client.LocalEndPoint).Port, target, port, client.Close, route);
+                lease = Register(6, ((IPEndPoint)client.Client.LocalEndPoint).Port, target, port, client.Close, route, probe);
                 var connect = client.ConnectAsync(target, port);
                 if (!connect.Wait(5000)) throw new IOException("Gateway TCP connection timed out.");
                 connect.GetAwaiter().GetResult();
                 if (!Ready) throw new IOException("Gateway transport became unavailable.");
+                // A successful OS connect alone does not prove which next hop sent the SYN.
+                if (verifySyn && !SpinWait.SpinUntil(() => lease.SynForwarded, 100))
+                    throw new IOException("DNS TCP connection did not use the selected exit.");
                 return new RoutedTcp(client, lease);
             } catch { client.Close(); if (lease != null) lease.Close(); throw; }
         }
         public RoutedUdp OpenUdp(IPAddress target, int port, Route route = null) {
+            return OpenUdp(target,port,route,route != null);
+        }
+        internal RoutedUdp OpenUdp(IPAddress target, int port, Route route, bool probe) {
             ValidateTarget(target, port);
             var client = new UdpClient(AddressFamily.InterNetwork);
             Lease lease = null;
@@ -138,7 +186,7 @@ namespace AdvancedAINetwork.Gateway {
                 client.ExclusiveAddressUse = true;
                 client.DontFragment = true;
                 client.Client.Bind(new IPEndPoint(local, 0));
-                lease = Register(17, ((IPEndPoint)client.Client.LocalEndPoint).Port, target, port, client.Close, route);
+                lease = Register(17, ((IPEndPoint)client.Client.LocalEndPoint).Port, target, port, client.Close, route, probe);
                 client.Connect(target, port);
                 return new RoutedUdp(client, lease);
             } catch { client.Close(); if (lease != null) lease.Close(); throw; }
@@ -159,10 +207,16 @@ namespace AdvancedAINetwork.Gateway {
                         }
                     }
                     if (lease != null) {
-                        try { lease.Route.Send(packet, (int)length, metadata, lease.Probe); Interlocked.Increment(ref forwarded); }
+                        try {
+                            lease.Route.Send(packet, (int)length, metadata, lease.Probe);
+                            int header = (packet[0] & 15) * 4;
+                            if (packet[9] == 6 && header + 14 <= length && (packet[header + 13] & 2) != 0)
+                                lease.SynForwarded = true;
+                            Interlocked.Increment(ref forwarded);
+                        }
                         catch (Exception error) { LastError = error.Message; Interlocked.Increment(ref errors); lease.Close(); }
                     } else if(length>=20 && Rules!=null && Rules().MatchesIp(packet,16)) {
-                        if(!RuleForwarding){Interlocked.Increment(ref ruleDrops);continue;}
+                        if(!RuleForwarding || BlockRulePacket(packet,(int)length)){Interlocked.Increment(ref ruleDrops);continue;}
                         try{using(var selected=RetainActiveRoute())selected.Send(packet,(int)length,metadata);Interlocked.Increment(ref rulePackets);}
                         catch(Exception error){LastError=error.Message;Interlocked.Increment(ref errors);}
                     } else {
@@ -202,9 +256,12 @@ namespace AdvancedAINetwork.Gateway {
             int released;
             internal readonly Route Route;
             internal readonly bool Probe;
+            internal volatile bool SynForwarded;
             long expiry = long.MaxValue;
             internal readonly string Key;
-            internal Lease(GatewayTransport owner, string key, Action close, Route route,bool probe) { Probe=probe;this.owner = owner; Key = key; this.close = close; Route=route; }
+            internal Lease(GatewayTransport owner, string key, Action close, Route route,bool probe) {
+                Probe=probe;this.owner = owner; Key = key; this.close = close; Route=route;
+            }
             internal void ReleaseRoute(){if(Interlocked.Exchange(ref released,1)==0)Route.Dispose();}
             internal bool Expired { get { return DateTime.UtcNow.Ticks > Interlocked.Read(ref expiry); } }
             public void Close() {

@@ -106,9 +106,9 @@ public sealed class DomainGuard : IDisposable {
             }
             try{
                 var pending=outgoing.BeginConnect("127.0.0.1",proxyPort,null,null);if(!pending.AsyncWaitHandle.WaitOne(2000))return;outgoing.EndConnect(pending);
-                outgoing.ReceiveTimeout=5000;outgoing.SendTimeout=5000;var remote=outgoing.GetStream();byte[] connect=Encoding.ASCII.GetBytes("CONNECT "+domain+":"+port+" HTTP/1.1\r\nHost: "+domain+":"+port+"\r\n\r\n");remote.Write(connect,0,connect.Length);
-                var header=new List<byte>();while(header.Count<4096){int b=remote.ReadByte();if(b<0)return;header.Add((byte)b);int n=header.Count;if(n>=4&&header[n-4]==13&&header[n-3]==10&&header[n-2]==13&&header[n-1]==10)break;}
-                string status=Encoding.ASCII.GetString(header.ToArray()).Split('\n')[0];if(!status.StartsWith("HTTP/1.1 200 ")&&!status.StartsWith("HTTP/1.0 200 "))return;
+                outgoing.SendTimeout=5000;var remote=outgoing.GetStream();byte[] connect=Encoding.ASCII.GetBytes("CONNECT "+domain+":"+port+" HTTP/1.1\r\nHost: "+domain+":"+port+"\r\n\r\n");remote.Write(connect,0,connect.Length);
+                string status=ProxyHandshake.ReadResponse(remote,ProxyHandshake.UpstreamTimeoutMs,4096);
+                if(!status.StartsWith("HTTP/1.1 200 ")&&!status.StartsWith("HTTP/1.0 200 "))return;
                 outgoing.ReceiveTimeout=0;outgoing.SendTimeout=0;incoming.ReceiveTimeout=0;incoming.SendTimeout=0;var local=incoming.GetStream();if(gateway){byte[] ok=Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection established\r\n\r\n");local.Write(ok,0,ok.Length);}Task a=local.CopyToAsync(remote),btask=remote.CopyToAsync(local);Task.WaitAny(a,btask);
             }finally{lock(sync){clients.Remove(outgoing);relays.Remove(outgoing);}}
         }

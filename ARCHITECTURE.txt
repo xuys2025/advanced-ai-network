@@ -2,6 +2,9 @@
 
 1. 独立守护接收系统 DNS。命中域名、后缀或关键词时返回选择性 TUN 地址；普通域名交给网卡 DNS。
 2. 受保护域名经 198.19.64.0/18 本机 TUN 进入专用转发器。
+   网关向固定地址 1.1.1.1:443 建立连接，确认 SYN 经选定出口转发后，验证 cloudflare-dns.com 的 TLS 证书，再发送 DoH 查询。出口、证书或解析失败即结束请求。专用流量阻断外部 TCP/UDP 53。
+   每条出口分别缓存有效 IPv4 答案，取 A、CNAME 链与 HTTP 允许的最短有效期，上限 300 秒。同名并发查询共享一次请求。
+   downloads.claude.ai 按下载例外交给 Clash，域名解析的加密与回退取决于该订阅。
 3. 官方 Desktop、原生 CLI、内置 CLI 和规则程序通过 WinDivert 选取 TCP/UDP 流量。
 4. IPv4 CIDR 与 ASN 匹配的直接流量也由 LAN 服务转发。
 5. GatewayTransport 在建立连接前记录 socket 归属。GatewayLink 通过 Npcap 设置以太网下一跳。

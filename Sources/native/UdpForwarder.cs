@@ -38,7 +38,7 @@ public sealed class UdpForwarder:IDisposable {
         if(pid==(uint)Process.GetCurrentProcess().Id)return false;
         int selected=cached>=0?cached:SelectOwner==null?(Owner(pid)?1:0):SelectOwner(pid);
         if(selected==0)return false;
-        if(selected==2||stopped||IsReady!=null&&!IsReady()){Interlocked.Increment(ref dropped);return true;}
+        if(U16(b,h+2)==53||selected==2||stopped||IsReady!=null&&!IsReady()){Interlocked.Increment(ref dropped);return true;}
         // Local application IPC is not a dedicated-exit destination. Broadcast and
         // multicast cannot be represented by a remote SOCKS exit and are dropped.
         if(b[16]==127)return false;

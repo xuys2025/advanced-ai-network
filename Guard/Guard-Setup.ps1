@@ -36,7 +36,10 @@ $managed=Join-Path $env:ProgramData 'AdvancedAINetworkLanGateway\managed-domains
 if($keywordMode -and (Test-Path -LiteralPath $managed)){
     $dispatchDns='127.0.0.3'
     $liveDomains=(Get-Content -LiteralPath $managed -Raw -Encoding UTF8|ConvertFrom-Json).rules[0]
-    $policyDomains=[string[]]@(@($liveDomains.domain_suffix)+@(@($liveDomains.domain)+'challenges.cloudflare.com'|Select-Object -Unique)+@($liveDomains.domain_keyword|ForEach-Object {'keyword:'+$_}))
+    $allRoots=@(($roots + @($liveDomains.domain_suffix)) | Select-Object -Unique)
+    $allExact=@(($exact + @($liveDomains.domain)) | Select-Object -Unique)
+    $allKeywords=@((@('datadog','sentry','sift') + @($liveDomains.domain_keyword)) | Select-Object -Unique)
+    $policyDomains=[string[]]@($allRoots + $allExact + @($allKeywords | ForEach-Object {'keyword:'+$_}))
     [Array]::Sort($policyDomains,[StringComparer]::Ordinal)
 }
 $policyDigest=[Security.Cryptography.SHA256]::Create()
@@ -126,7 +129,9 @@ function Get-EffectiveCoverage([switch]$IncludeWildcard) {
     }
     $covered=0
     foreach($valid in $matches.Values){if($valid){$covered++}}
-    [pscustomobject]@{covered=$covered;required=$expected.Count;keyword_system_enabled=$keywordSystem}
+    $missing=@($expected.Keys | Where-Object {!$matches.ContainsKey($_)} | Sort-Object)
+    $wrongTarget=@($matches.Keys | Where-Object {!$matches[$_]} | Sort-Object)
+    [pscustomobject]@{covered=$covered;required=$expected.Count;keyword_system_enabled=$keywordSystem;missing=$missing;wrong_target=$wrongTarget}
 }
 function Status {
     $rules=@(OwnedRules)
@@ -198,8 +203,18 @@ function RepairRules([switch]$ActivateKeywords) {
             }else{foreach($r in $byName['.']){if(@($r.NameServers).Count -ne 1 -or $r.NameServers -notcontains '127.0.0.3'){Set-DnsClientNrptRule -Name $r.Name -NameServers '127.0.0.3'}}}
         }
         if($ActivateKeywords){
+            $wait=[Diagnostics.Stopwatch]::StartNew()
             $coverage=Get-EffectiveCoverage -IncludeWildcard
-            if($coverage.covered -ne $coverage.required){throw '有效 DNS 策略未完整生效。'}
+            $initialCovered=$coverage.covered
+            while ($coverage.covered -ne $coverage.required -and $wait.Elapsed.TotalSeconds -lt 10) {
+                Start-Sleep -Milliseconds 500
+                $coverage=Get-EffectiveCoverage -IncludeWildcard
+            }
+            if ($coverage.covered -ne $coverage.required) {
+                $missing=@($coverage.missing | Select-Object -First 5) -join ', '
+                $wrongTarget=@($coverage.wrong_target | Select-Object -First 5) -join ', '
+                throw ('有效 DNS 策略未完整生效。首次生效 {0}/{2}，复查后 {1}/{2}。未出现 {3} 条（{4}），DNS 目标不符 {5} 条（{6}）。' -f $initialCovered,$coverage.covered,$coverage.required,$coverage.missing.Count,$missing,$coverage.wrong_target.Count,$wrongTarget)
+            }
             [IO.File]::WriteAllText($keywordMarker,'Apply rule keyword matching to Windows DNS')
         }
     }catch{

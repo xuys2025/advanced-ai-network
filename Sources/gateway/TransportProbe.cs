@@ -37,10 +37,11 @@ public static class TransportProbe {
             report["gateway_dns_answer"] = dns.Resolve("example.com").ToString();
             for (int round = 1; round <= 3; round++) {
                 using (var socket = transport.OpenTcp(IPAddress.Parse("1.1.1.1"), 443)) report["gateway_https_" + round] = LinkProbe.HttpsTrace(socket.Client);
-                using (var socket = transport.OpenUdp(IPAddress.Parse("1.1.1.1"), 53)) LinkProbe.Dns(socket.Client);
+                using (var route = transport.RetainActiveRoute())
+                using (var socket = transport.OpenResolver(route,false)) LinkProbe.Dns(socket.Client);
                 report["clash_https_" + round] = Clash(int.Parse(args[3]));
             }
-            report["gateway_udp_dns_rounds"] = 3;
+            report["gateway_doh_rounds"] = 3;
             Require(transport.Ready && transport.LastError.Length == 0, "Gateway transport error: " + transport.LastError);
             report["success"] = true;
         } catch (Exception error) { report["error"] = error.GetBaseException().Message; }

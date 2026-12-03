@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -7,6 +6,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 
 namespace AdvancedAINetwork.Gateway {
     // Resolve over the same gateway, without consulting protected synthetic DNS
@@ -14,39 +14,43 @@ namespace AdvancedAINetwork.Gateway {
     public sealed class GatewayDns {
         readonly GatewayTransport transport;
         readonly GatewayTransport.Route route;
-        readonly ConcurrentDictionary<string, Cache> cache = new ConcurrentDictionary<string, Cache>(StringComparer.OrdinalIgnoreCase);
-        sealed class Cache { public IPAddress Address; public DateTime Until; }
-        public GatewayDns(GatewayTransport transport, GatewayTransport.Route route=null) { this.transport = transport; this.route=route; }
+        readonly CancellationToken stopping;
+        public GatewayDns(GatewayTransport transport, GatewayTransport.Route route=null)
+            : this(transport, route, CancellationToken.None) {}
+        internal GatewayDns(GatewayTransport transport, GatewayTransport.Route route, CancellationToken stopping) {
+            this.transport = transport;
+            this.route = route;
+            this.stopping = stopping;
+        }
         public IPAddress Resolve(string name) {
+            stopping.ThrowIfCancellationRequested();
+            using (var active = route == null ? transport.RetainActiveRoute() : null)
+                return ResolveOn(name,route ?? active,route != null);
+        }
+        internal IPAddress ResolveOn(string name, GatewayTransport.Route selected, bool probe) {
+            stopping.ThrowIfCancellationRequested();
             IPAddress numeric;
             if (IPAddress.TryParse(name, out numeric)) {
                 if (numeric.AddressFamily != AddressFamily.InterNetwork) throw new IOException("IPv6 is not enabled.");
                 return numeric;
             }
             name = new IdnMapping().GetAscii(name.TrimEnd('.')).ToLowerInvariant();
-            Cache hit;
-            if (cache.TryGetValue(name, out hit) && hit.Until > DateTime.UtcNow) return hit.Address;
-            byte[] query = Query(name);
-            byte[] answer;
-            using (var socket = transport.OpenUdp(IPAddress.Parse("1.1.1.1"), 53, route)) {
-                socket.Client.Client.ReceiveTimeout = 2500;
-                socket.Client.Send(query, query.Length);
-                IPEndPoint peer = null;
-                answer = socket.Client.Receive(ref peer);
-            }
-            if (answer.Length >= 4 && (answer[2] & 2) != 0) {
-                using (var socket = transport.OpenTcp(IPAddress.Parse("1.1.1.1"), 53, route)) {
-                    socket.Client.ReceiveTimeout = socket.Client.SendTimeout = 3000;
-                    var stream = socket.Client.GetStream();
-                    stream.WriteByte((byte)(query.Length >> 8)); stream.WriteByte((byte)query.Length);
-                    stream.Write(query, 0, query.Length);
-                    byte[] size = Read(stream, 2); answer = Read(stream, U16(size, 0));
+            long generation = transport.RequireDnsRoute(selected, probe);
+            var address = selected.DnsFor(generation).Get(name, () => {
+                byte[] query = Query(name);
+                using (var socket = transport.OpenResolver(selected, probe))
+                using (stopping.Register(socket.Dispose)) {
+                    stopping.ThrowIfCancellationRequested();
+                    if (transport.RequireDnsRoute(selected, probe) != generation) throw new IOException("Dedicated DNS route changed.");
+                    int ttl, maxAge, age;
+                    byte[] reply = DohClient.Exchange(socket.Client, query, out maxAge, out age);
+                    var ip = Parse(query, reply, out ttl);
+                    return new DnsCache.Answer(ip, Math.Max(0, Math.Min(ttl, maxAge) - age));
                 }
-            }
-            int ttl;
-            IPAddress result = Parse(query, answer, out ttl);
-            if (cache.Count < 4096) cache[name] = new Cache { Address = result, Until = DateTime.UtcNow.AddSeconds(Math.Min(ttl, 300)) };
-            return result;
+            }, stopping);
+            stopping.ThrowIfCancellationRequested();
+            if (transport.RequireDnsRoute(selected, probe) != generation) throw new IOException("Dedicated DNS route changed.");
+            return address;
         }
         internal static byte[] Query(string name) {
             if (name.Length == 0 || name.Length > 253) throw new IOException("Invalid DNS name.");
@@ -60,48 +64,96 @@ namespace AdvancedAINetwork.Gateway {
             query.AddRange(new byte[] { 0, 0, 1, 0, 1 }); return query.ToArray();
         }
         static int U16(byte[] bytes, int offset) { if (offset + 2 > bytes.Length) throw new IOException("Truncated DNS response."); return bytes[offset] * 256 + bytes[offset + 1]; }
-        static void SkipName(byte[] bytes, ref int offset) {
-            for (int labels = 0; labels < 128; labels++) {
-                if (offset >= bytes.Length) throw new IOException("Truncated DNS name.");
-                int length = bytes[offset++];
-                if (length == 0) return;
-                if ((length & 192) == 192) { if (offset >= bytes.Length) throw new IOException("Truncated DNS pointer."); offset++; return; }
-                if (length > 63 || offset + length > bytes.Length) throw new IOException("Invalid DNS label.");
-                offset += length;
+        static string ReadName(byte[] data, ref int offset) {
+            var name = new StringBuilder();
+            int cursor = offset, next = -1, limit = cursor;
+            for (int hops = 0; hops < 256 && cursor < data.Length; hops++) {
+                int size = data[cursor++];
+                if (size == 0) {
+                    offset = next < 0 ? cursor : next;
+                    return name.ToString();
+                }
+                if ((size & 192) == 192) {
+                    if (cursor >= data.Length) break;
+                    int target = ((size & 63) << 8) | data[cursor++];
+                    if (target < 12 || target >= limit) break;
+                    if (next < 0) next = cursor;
+                    limit = cursor = target;
+                    continue;
+                }
+                if (size > 63 || cursor + size > data.Length) break;
+                if (name.Length > 0) name.Append('.');
+                if (name.Length + size > 253) break;
+                for (int i = 0; i < size; i++) {
+                    byte c = data[cursor++];
+                    if (c < 33 || c > 126 || c == '.') throw new IOException("Invalid DNS label.");
+                    name.Append((char)c);
+                }
             }
-            throw new IOException("Invalid DNS name.");
+            throw new IOException("Invalid DNS name or compression pointer.");
+        }
+        sealed class Record {
+            internal IPAddress Address;
+            internal string Alias;
+            internal int Ttl = 300;
         }
         internal static IPAddress Parse(byte[] query, byte[] answer, out int ttl) {
             ttl = 0;
-            if (answer.Length < 12 || answer[0] != query[0] || answer[1] != query[1] ||
-                (answer[2] & 128) == 0 || (answer[2] & 120) != 0 || (answer[3] & 15) != 0 || U16(answer, 4) != 1)
+            if (query.Length < 17 || answer.Length < 12 || answer[0] != query[0] || answer[1] != query[1] ||
+                (answer[2] & 0xfa) != 0x80 || (answer[3] & 15) != 0 || U16(answer, 4) != 1)
                 throw new IOException("DNS resolution did not return a valid response.");
-            int offset = 12; SkipName(answer, ref offset);
-            if (offset + 4 > answer.Length || U16(answer, offset) != 1 || U16(answer, offset + 2) != 1) throw new IOException("Unexpected DNS question.");
-            // Match the uncompressed question emitted by the resolver.
-            if (offset + 4 != query.Length) throw new IOException("DNS question mismatch.");
-            for (int i = 12; i < query.Length; i++) if (answer[i] != query[i]) throw new IOException("DNS question mismatch.");
+            int offset = 12, question = 12;
+            string wanted = ReadName(query, ref question);
+            if (!String.Equals(wanted, ReadName(answer, ref offset), StringComparison.OrdinalIgnoreCase) ||
+                U16(answer, offset) != 1 || U16(answer, offset + 2) != 1)
+                throw new IOException("Unexpected DNS question.");
             offset += 4;
+            var records = new Dictionary<string,Record>(StringComparer.OrdinalIgnoreCase);
             int count = U16(answer, 6);
-            for (int record = 0; record < count; record++) {
-                SkipName(answer, ref offset);
+            for (int i = 0; i < count; i++) {
+                string owner = ReadName(answer, ref offset);
                 if (offset + 10 > answer.Length) throw new IOException("Truncated DNS record.");
-                int type = U16(answer, offset), cls = U16(answer, offset + 2), length = U16(answer, offset + 8);
-                uint lifetime = ((uint)answer[offset + 4] << 24) | ((uint)answer[offset + 5] << 16) | ((uint)answer[offset + 6] << 8) | answer[offset + 7];
+                int type = U16(answer, offset), cls = U16(answer, offset+2), size = U16(answer, offset+8);
+                uint lifetime = ((uint)answer[offset+4]<<24) | ((uint)answer[offset+5]<<16) |
+                    ((uint)answer[offset+6]<<8) | answer[offset+7];
                 offset += 10;
-                if (offset + length > answer.Length) throw new IOException("Truncated DNS data.");
-                if (type == 1 && cls == 1 && length == 4) {
-                    ttl = (int)Math.Min(lifetime, 300u);
-                    return new IPAddress(new byte[] { answer[offset], answer[offset + 1], answer[offset + 2], answer[offset + 3] });
+                int end = offset + size;
+                if (end > answer.Length) throw new IOException("Truncated DNS data.");
+                if (cls == 1 && (type == 1 || type == 5)) {
+                    Record r;
+                    if (!records.TryGetValue(owner,out r)) records.Add(owner,r = new Record());
+                    r.Ttl = Math.Min(r.Ttl,(int)Math.Min(lifetime,300u));
+                    if (type == 1) {
+                        if (size != 4 || r.Alias != null) throw new IOException("Invalid DNS address record.");
+                        if (r.Address == null) r.Address = new IPAddress(new byte[]{answer[offset],answer[offset+1],answer[offset+2],answer[offset+3]});
+                    } else {
+                        string alias = ReadName(answer,ref offset);
+                        if (offset != end || alias.Length == 0 || r.Address != null ||
+                            (r.Alias != null && !String.Equals(r.Alias,alias,StringComparison.OrdinalIgnoreCase)))
+                            throw new IOException("Invalid DNS alias.");
+                        r.Alias = alias;
+                    }
                 }
-                offset += length;
+                offset = end;
             }
-            throw new IOException("DNS response has no IPv4 address.");
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            ttl = 300;
+            Record row;
+            while (visited.Count < 32 && visited.Add(wanted) && records.TryGetValue(wanted,out row)) {
+                ttl = Math.Min(ttl,row.Ttl);
+                if (row.Address != null) return row.Address;
+                wanted = row.Alias;
+            }
+            throw new IOException("DNS response has no IPv4 address for the question.");
         }
         internal static byte[] Read(Stream stream, int count) {
             if (count < 1 || count > 65535) throw new IOException("Invalid response length.");
             var bytes = new byte[count];
-            for (int position = 0; position < count;) { int read = stream.Read(bytes, position, count - position); if (read == 0) throw new EndOfStreamException(); position += read; }
+            for (int position = 0; position < count;) {
+                int read = stream.Read(bytes, position, count - position);
+                if (read == 0) throw new EndOfStreamException();
+                position += read;
+            }
             return bytes;
         }
     }
