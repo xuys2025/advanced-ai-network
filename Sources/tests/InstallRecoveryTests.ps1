@@ -12,6 +12,7 @@ function Read-Function([string]$File,[string]$Name){
 . (Read-Function 'Install.ps1' 'Restore-GatewayFiles')
 . (Read-Function 'Check.ps1' 'ConvertTo-ExitIPv4')
 . (Read-Function 'Check.ps1' 'Test-ExitPaths')
+. (Read-Function 'Guard\Guard-Setup.ps1' 'Get-EffectiveCoverage')
 . (Read-Function 'Guard\Guard-Setup.ps1' 'RepairRules')
 
 if($env:GITHUB_ACTIONS -eq 'true'){
@@ -58,7 +59,10 @@ function Add-DnsClientNrptRule($Namespace,$NameServers,$Comment,$DisplayName,[sw
 function Set-DnsClientNrptRule($Name,$NameServers){($rules | Where-Object Name -eq $Name).NameServers=@($NameServers)}
 function Remove-DnsClientNrptRule($Name,[switch]$Force){$script:rules=@($rules | Where-Object Name -ne $Name)}
 function Clear-DnsClientCache{}
-function Get-EffectiveCoverage([switch]$IncludeWildcard){@{covered=[int](!$reject);required=1}}
+function Get-DnsClientNrptPolicy([switch]$Effective,$ErrorAction){
+    if(!$Effective){throw 'Expected effective NRPT policy.'}
+    $rules | Where-Object { !$reject -or $_.Namespace -notcontains '.' }
+}
 try{
     $backup=Join-Path $guardPath 'backup'
     $null=New-Item -ItemType Directory $backup
